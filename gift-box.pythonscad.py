@@ -26,6 +26,10 @@ display_tab.add_parameter('Exploded gap', 28.0, range=(5.0, 80.0, 1.0), descript
 display_tab.add_parameter('F6 export', 'All', options=['All', 'Lid', 'Base', 'Bow', 'Ribbons', 'Inserts', 'Off'])
 display_tab.add_parameter('Output folder', 'gift-exports', description='Relative to this file, or enter an absolute path.')
 
+display_tab.add_parameter('Combined layouts',True,description='With All, also arrange three print jobs inside the usable area.')
+display_tab.add_parameter('Usable XY',[290.,290.],description='Available rectangle in mm after allowing for margins and purge tower.')
+display_tab.add_parameter('Individual spares',False,description='Also export one file per side strip.')
+
 sizing_tab = params.group('02  Sizing')
 sizing_tab.add_parameter('Gift XYZ', [65.0, 65.0, 18.0], description='Outside dimensions of the inner box including its lid, in mm.')
 sizing_tab.add_parameter('Border', 20.0, description='Minimum distance from gift to each side wall.')
@@ -261,6 +265,7 @@ def build(params):
     def strip_files():
         files={}
         layout=None
+        placed_strips={}
         if glue:
             y=0
             for group,enabled,length in [('base',base_side,long_len),('lid',lid_side,short_len)]:
@@ -270,9 +275,10 @@ def build(params):
                 for i,side in enumerate(sides):
                     files['ribbon-'+group+'-'+side]=piece
                     placed=piece.translate([i*(band+4),y,0])
+                    placed_strips[group.title()+" strip - "+side]=placed.color(white)
                     layout=placed if layout is None else layout|placed
                 y+=length+4
-        return files,layout
+        return files,layout,placed_strips
 
     def upright_strips(is_lid,xshift,z,extra):
         over=(gap+skirt if is_lid else 0)+thick/2+extra
@@ -376,38 +382,103 @@ def build(params):
     def make_bow():
         return ((knot()|loop(1)|loop(-1))*scale).color(white)
 
-    # Keep PythonSCAD's native named, colored objects. Also package them under
-    # a single 3MF component parent, so the inlays cannot be auto-arranged away.
-    def grouped_copy(source,target,title):
+    def package(source,target,title,groups):
+        # PythonSCAD writes named meshes. Only physically joined volumes
+        # share a component parent. Keep loose pieces as distinct build items.
         import zipfile
         import xml.etree.ElementTree as ET
         from uuid import uuid4
+        ns='{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}'
+        prod='{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}'
+        ET.register_namespace('',ns[1:-1])
+        ET.register_namespace('p',prod[1:-1])
         with zipfile.ZipFile(source) as src:
             key=next(k for k in src.namelist() if k.lower()=='3d/3dmodel.model')
-            ns='{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}'
-            prod='{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}'
-            ET.register_namespace('',ns[1:-1])
-            ET.register_namespace('p',prod[1:-1])
             root=ET.fromstring(src.read(key))
+            for meta in root.findall(ns+'metadata'):
+                if meta.get('name')=='Title': meta.text=title
             res=root.find(ns+'resources')
-            build=root.find(ns+'build')
-            parent=str(1+max(int(x.get('id','0')) for x in res))
-            obj=ET.SubElement(res,ns+'object',{'id':parent,'name':title,'type':'model',prod+'UUID':str(uuid4())})
-            refs=ET.SubElement(obj,ns+'components')
-            for child in list(build.findall(ns+'item')):
-                ET.SubElement(refs,ns+'component',dict(child.attrib))
-                build.remove(child)
-            ET.SubElement(build,ns+'item',{'objectid':parent,prod+'UUID':str(uuid4())})
-            for part in res.findall(ns+'object'):
+            bed=root.find(ns+'build')
+            by_id={o.get('id'):o for o in res.findall(ns+'object')}
+            items={by_id[it.get('objectid')].get('name'):it for it in bed.findall(ns+'item')}
+            # Native files can reference yellow at object level but use
+            # a different uniform color on every triangle. Align both.
+            for part in by_id.values():
                 colors={(f.get('pid'),f.get('p1')) for f in part.iter(ns+'triangle')}
                 if len(colors)==1:
                     pid,idx=colors.pop()
-                    if pid and idx:
+                    if pid and idx is not None:
                         part.set('pid',pid)
                         part.set('pindex',idx)
+            for label,names in groups.items():
+                if len(names)<2: continue
+                parent=str(1+max(int(x.get('id','0')) for x in res))
+                obj=ET.SubElement(res,ns+'object',{'id':parent,'name':label,'type':'model',prod+'UUID':str(uuid4())})
+                refs=ET.SubElement(obj,ns+'components')
+                for name in names:
+                    child=items[name]
+                    attrs={'objectid':child.get('objectid'),prod+'UUID':str(uuid4())}
+                    if child.get('transform'): attrs['transform']=child.get('transform')
+                    ET.SubElement(refs,ns+'component',attrs)
+                    bed.remove(child)
+                ET.SubElement(bed,ns+'item',{'objectid':parent,prod+'UUID':str(uuid4())})
             with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED) as dst:
                 for k in src.namelist():
                     dst.writestr(k,ET.tostring(root,encoding='utf-8',xml_declaration=True) if k==key else src.read(k))
+
+        # Optional Bambu-compatible copy. Same mesh IDs and transforms as the
+        # portable file. Logical filament numbers follow first use of each color.
+        if not groups or not any(len(v)>1 for v in groups.values()): return
+        import json
+        cfg=ET.Element('config')
+        colors=[]
+        all_objects={o.get('id'):o for o in res.findall(ns+'object')}
+        def meta(node,k,v):
+            ET.SubElement(node,'metadata',key=k,value=str(v))
+        for item in bed.findall(ns+'item'):
+            uid=item.get('objectid')
+            parent=all_objects[uid]
+            entry=ET.SubElement(cfg,'object',id=uid)
+            meta(entry,'name',parent.get('name'))
+            ids=[c.get('objectid') for c in parent.iter(ns+'component')] or [uid]
+            for i,num in enumerate(ids):
+                part=all_objects[num]
+                mat=res.find(ns+"basematerials[@id='%s']"%part.get('pid'))
+                if mat is None or part.get('pindex') is None:
+                    print("No uniform material for",part.get('name'),"keeping portable file only.")
+                    return
+                rgb=mat[int(part.get('pindex'))].get('displaycolor')[:7]
+                if rgb not in colors: colors.append(rgb)
+                slot=colors.index(rgb)+1
+                if i==0: meta(entry,'extruder',slot)
+                p=ET.SubElement(entry,'part',id=num,subtype='normal_part')
+                meta(p,'name',part.get('name'))
+                meta(p,'extruder',slot)
+        settings={'filament_colour':colors,'filament_type':['PLA']*len(colors),
+                  'printer_model':'Bambu Lab H2D','printer_variant':'0.4',
+                  'printer_settings_id':'Bambu Lab H2D 0.4 nozzle','nozzle_diameter':['0.4','0.4'],
+                  'layer_height':'0.12','initial_layer_print_height':'0.2',
+                  'wall_loops':'2','wall_generator':'arachne','enable_support':'0'}
+        for node in root.findall(ns+'metadata'):
+            if node.get('name')=='Application':
+                node.text='BambuStudio-02.00.00.00'
+        maker=ET.Element(ns+'metadata',name='Designer')
+        maker.text='PythonSCAD gift box'
+        root.insert(0,maker)
+        tag=ET.Element(ns+'metadata',name='BambuStudio:3mfVersion')
+        tag.text='1'
+        root.insert(0,tag)
+        variant=target.with_name(title+'-H2D.3mf')
+        with zipfile.ZipFile(target) as original,zipfile.ZipFile(variant,'w',zipfile.ZIP_DEFLATED) as dst:
+            for k in original.namelist():
+                data=original.read(k)
+                if k==key: data=ET.tostring(root,encoding='utf-8',xml_declaration=True)
+                if k=='[Content_Types].xml' and b'Extension="config"' not in data:
+                    data=data.replace(b'</Types>',b'<Default Extension="config" ContentType="application/octet-stream"/></Types>')
+                dst.writestr(k,data)
+            dst.writestr('Metadata/model_settings.config',ET.tostring(cfg,encoding='utf-8',xml_declaration=True))
+            dst.writestr('Metadata/project_settings.config',json.dumps(settings))
+        print("H2D copy",variant.name,"filaments",colors)
 
     def tray_ring(w,h,r,z):
         pts=[]
@@ -461,7 +532,7 @@ def build(params):
         return Path.home()/"PythonSCAD"/"gift-box"/target
 
     def run():
-        strip_set,layout=strip_files()
+        strip_set,layout,strips_3mf=strip_files()
         assembly=view in ('Assembly','Exploded','Section')
         want_base=job in ('Base','All')
         want_lid=job in ('Lid','All')
@@ -549,32 +620,77 @@ def build(params):
         except (OSError,RuntimeError,ValueError) as exc:
             print("Export skipped.",exc,"Choose a writable absolute Output folder in 01 Display.")
             return
-        def write(name,parts):
-            multi=len(parts)>1
+        from tempfile import TemporaryDirectory
+        def write(name,parts,groups=None):
+            if not parts: return
             target=output/(name+'.3mf')
-            raw=output/(name+'-native.3mf') if multi else target
-            old=raw.stat().st_mtime_ns if raw.exists() else None
-            cad.export(parts,str(raw))
-            # In F5 preview export() does no work. Avoid touching existing files.
-            if multi and raw.exists() and raw.stat().st_mtime_ns!=old:
-                grouped_copy(raw,target,name)
-        if job in ("All","Ribbons") and layout is not None:
-            for label,part in strip_set.items():
-                write(label,{label:part.color(white)})
-            write("ribbons-all",{"Side strips":layout.color(white)})
-            print("Side strips, mm",band,long_len,short_len,thick)
+            with TemporaryDirectory(dir=output) as tmp:
+                raw=Path(tmp)/target.name
+                cad.export(parts,str(raw))
+                if not raw.is_file(): return
+                done=Path(tmp)/'ready.3mf'
+                package(raw,done,name,groups or {})
+                done.replace(target)
+                variant=done.with_name(name+"-H2D.3mf")
+                if variant.exists(): variant.replace(output/variant.name)
+            print("Saved",target.name, list(parts))
+        # Use conservative footprint rectangles, including both wave peaks.
+        def arrange(name,blocks,groups=None):
+            blocks=[b for b in blocks if b[0]]
+            if not blocks: return
+            bx,by=map(float,params['Usable XY'])
+            for axis in (0,1):
+                widths=[b[3] for b in blocks]
+                heights=[b[4] for b in blocks]
+                dx=sum(widths)+8*(len(blocks)-1) if axis==0 else max(widths)
+                dy=sum(heights)+8*(len(blocks)-1) if axis==1 else max(heights)
+                if dx>bx or dy>by: continue
+                result={}
+                cursor=0
+                for pieces,x0,y0,w,h in blocks:
+                    x=(cursor if axis==0 else (dx-w)/2)-x0
+                    y=(cursor if axis==1 else (dy-h)/2)-y0
+                    for label,piece in pieces.items():
+                        result[label]=piece.translate([x,y,0])
+                    cursor+=(h if axis else w)+8
+                write(name,result,groups)
+                return
+            print("Layout skipped",name,"exceeds Usable XY. Use separate files.")
+        bows={}
+        if want_bow:
+            bows={"Bow half A":half,"Bow half B":half.translate([0,32*scale,0])}
+            write("bow-pair",bows)
+        if job in ("All","Ribbons") and strips_3mf:
+            if params['Individual spares']:
+                for label,part in strip_set.items():
+                    write(label,{label:part.color(white)})
+            write("ribbons-all",strips_3mf)
+        trays=[]
         if job in ("Inserts","All"):
             for up,label in [(False,"lower"),(True,"upper")]:
-                write("insert-"+label,{label+" insert":insert(up).color("White")})
+                part={label.title()+" insert":insert(up).color("White")}
+                write("insert-"+label,part)
+                trays.append((part,-ix/2,-iy/2,ix,iy))
         if want_lid:
-            write('gift-box-lid',printable(lid))
+            cap=printable(lid)
+            write('gift-box-lid',cap,{'Lid':list(cap)})
         if want_base:
             if vase:
                 write('gift-box-vase',{'Solid spiral blank':body(True).color(red)})
             else:
-                write('gift-box-base',printable(base))
-        if want_bow:
-            write("bow-pair",{"Bow halves":pair})
+                shell=printable(base)
+                write('gift-box-base',shell,{'Base with inlay':list(shell)})
+        if job=="All" and params['Combined layouts']:
+            if not vase:
+                w=W+2*amp
+                h=H+2*amp
+                d=skirt+gap
+                arrange('01-shells',[(shell,-w/2,-h/2,w,h),(cap,-w/2-d,-h/2-d,w+2*d,h+2*d)],
+                        {'Base with inlay':list(shell),'Lid':list(cap)})
+            arrange('02-inserts',trays)
+            sy=(long_len if base_side else 0)+(short_len if lid_side else 0)+4
+            arrange('03-decorations',[(strips_3mf,0,0,4*(band+4),sy),
+                                      (bows,-34*scale,-2*scale,68*scale,63*scale)])
         print('F6 destination:',output)
 
     try:
